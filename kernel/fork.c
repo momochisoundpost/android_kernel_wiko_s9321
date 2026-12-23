@@ -170,6 +170,7 @@ static void account_kernel_stack(struct thread_info *ti, int account)
 
 void free_task(struct task_struct *tsk)
 {
+	put_seccomp_filter(tsk);
 	account_kernel_stack(tsk->stack, -1);
 	free_thread_info(tsk->stack);
 	rt_mutex_debug_task_free(tsk);
@@ -1200,6 +1201,7 @@ static struct task_struct *copy_process(unsigned long clone_flags,
 	retval = copy_creds(p, clone_flags);
 	if (retval < 0)
 		goto bad_fork_free;
+	copy_seccomp(p);
 
 	/*
 	 * If multiple threads are within copy_process(), then this check

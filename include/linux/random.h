@@ -7,6 +7,14 @@
 #ifndef _LINUX_RANDOM_H
 #define _LINUX_RANDOM_H
 
+/*
+ * Flags for getrandom(2)
+ */
+#ifndef GRND_NONBLOCK
+#define GRND_NONBLOCK	0x0001
+#define GRND_RANDOM	0x0002
+#endif
+
 #include <linux/types.h>
 #include <linux/ioctl.h>
 #include <linux/irqnr.h>

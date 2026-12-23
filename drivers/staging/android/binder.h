@@ -32,6 +32,8 @@ enum {
 	BINDER_TYPE_HANDLE	= B_PACK_CHARS('s', 'h', '*', B_TYPE_LARGE),
 	BINDER_TYPE_WEAK_HANDLE	= B_PACK_CHARS('w', 'h', '*', B_TYPE_LARGE),
 	BINDER_TYPE_FD		= B_PACK_CHARS('f', 'd', '*', B_TYPE_LARGE),
+	BINDER_TYPE_FDA		= B_PACK_CHARS('f', 'd', 'a', B_TYPE_LARGE),
+	BINDER_TYPE_PTR		= B_PACK_CHARS('p', 't', '*', B_TYPE_LARGE),
 };
 
 enum {
@@ -46,6 +48,40 @@ enum {
  * driver takes care of re-writing the structure type and data as it moves
  * between processes.
  */
+struct binder_object_header {
+	__u32	type;
+};
+
+struct binder_buffer_object {
+	struct binder_object_header	hdr;
+	__u32				flags;
+	union {
+		struct {
+			void		*buffer;
+			size_t		length;
+		};
+		struct {
+			size_t		child;
+			size_t		child_offset;
+		};
+	};
+	size_t				parent;
+	size_t				parent_offset;
+};
+
+enum {
+	BINDER_BUFFER_HAS_PARENT	= 1U << 0,
+	BINDER_BUFFER_REF		= 1U << 1,
+};
+
+struct binder_fd_array_object {
+	struct binder_object_header	hdr;
+	__u32				_pad;
+	size_t				num_fds;
+	size_t				parent;
+	size_t				parent_offset;
+};
+
 struct flat_binder_object {
 	/* 8 bytes for large_flat_header. */
 	unsigned long		type;
@@ -161,6 +197,11 @@ struct binder_pri_ptr_cookie {
 	int priority;
 	void *ptr;
 	void *cookie;
+};
+
+struct binder_transaction_data_sg {
+	struct binder_transaction_data	tr;
+	size_t				buffers_size;
 };
 
 enum BinderDriverReturnProtocol {
@@ -321,6 +362,8 @@ enum BinderDriverCommandProtocol {
 	 */
 
 	BC_DEAD_BINDER_DONE = _IOW('c', 16, void *),
+	BC_TRANSACTION_SG = _IOW('c', 17, struct binder_transaction_data_sg),
+	BC_REPLY_SG = _IOW('c', 18, struct binder_transaction_data_sg),
 	/*
 	 * void *: cookie
 	 */

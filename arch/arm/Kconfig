@@ -2024,6 +2024,10 @@ config USE_LDRDSTRD_OVER_LDMSTM
 	  Cortex-A15 perform better when use LDRD/STRD to access memory.
 	  Selecting this to optimize memory copy routines.
 
+config HAVE_ARCH_SECCOMP_FILTER
+	bool
+	default y
+
 config SECCOMP
 	bool
 	prompt "Enable seccomp to safely compute untrusted bytecode"
@@ -2037,6 +2041,14 @@ config SECCOMP
 	  enabled via prctl(PR_SET_SECCOMP), it cannot be disabled
 	  and the task is only allowed to execute a few safe syscalls
 	  defined by each seccomp mode.
+
+config SECCOMP_FILTER
+	bool "Enable seccomp filter (BPF) support"
+	depends on SECCOMP && HAVE_ARCH_SECCOMP_FILTER
+	default n
+	---help---
+	  Enable tasks to build secure computing environments defined
+	  in terms of Berkeley Packet Filter programs.
 
 config CC_STACKPROTECTOR
 	bool "Enable -fstack-protector buffer overflow detection (EXPERIMENTAL)"

@@ -206,6 +206,13 @@ typedef struct siginfo {
 #define BUS_MCEERR_AR	(__SI_FAULT|4)
 /* hardware memory error detected in process but not consumed: action optional*/
 #define BUS_MCEERR_AO	(__SI_FAULT|5)
+
+/*
+ * SIGSYS si_codes
+ */
+#ifndef SYS_SECCOMP
+#define SYS_SECCOMP		(__SI_FAULT|1)
+#endif
 #define NSIGBUS		5
 
 /*

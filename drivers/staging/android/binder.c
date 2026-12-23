@@ -48,8 +48,21 @@ static HLIST_HEAD(binder_dead_nodes);
 
 static struct dentry *binder_debugfs_dir_entry_root;
 static struct dentry *binder_debugfs_dir_entry_proc;
-static struct binder_node *binder_context_mgr_node;
-static uid_t binder_context_mgr_uid = -1;
+struct binder_context {
+	struct binder_node *binder_context_mgr_node;
+	uid_t binder_context_mgr_uid;
+	const char *name;
+};
+
+struct binder_device {
+	struct hlist_node hlist;
+	struct miscdevice miscdev;
+	struct binder_context context;
+};
+
+static HLIST_HEAD(binder_devices);
+static char *binder_devices_param = CONFIG_ANDROID_BINDER_DEVICES;
+module_param_named(devices, binder_devices_param, charp, 0444);
 static int binder_last_id;
 static struct workqueue_struct *binder_deferred_workqueue;
 
@@ -149,7 +162,7 @@ enum binder_stat_types {
 
 struct binder_stats {
 	int br[_IOC_NR(BR_FAILED_REPLY) + 1];
-	int bc[_IOC_NR(BC_DEAD_BINDER_DONE) + 1];
+	int bc[_IOC_NR(BC_REPLY_SG) + 1];
 	int obj_created[BINDER_STAT_COUNT];
 	int obj_deleted[BINDER_STAT_COUNT];
 };
@@ -272,6 +285,7 @@ struct binder_buffer {
 	struct binder_node *target_node;
 	size_t data_size;
 	size_t offsets_size;
+	size_t extra_buffers_size;
 	uint8_t data[0];
 };
 
@@ -315,6 +329,7 @@ struct binder_proc {
 	int ready_threads;
 	long default_priority;
 	struct dentry *debugfs_entry;
+	struct binder_context *context;
 };
 
 enum {
@@ -729,7 +744,9 @@ err_no_vma:
 
 static struct binder_buffer *binder_alloc_buf(struct binder_proc *proc,
 					      size_t data_size,
-					      size_t offsets_size, int is_async)
+					      size_t offsets_size,
+					      size_t extra_buffers_size,
+					      int is_async)
 {
 	struct rb_node *n = proc->free_buffers.rb_node;
 	struct binder_buffer *buffer;
@@ -746,7 +763,8 @@ static struct binder_buffer *binder_alloc_buf(struct binder_proc *proc,
 	}
 
 	size = ALIGN(data_size, sizeof(void *)) +
-		ALIGN(offsets_size, sizeof(void *));
+		ALIGN(offsets_size, sizeof(void *)) +
+		ALIGN(extra_buffers_size, sizeof(void *));
 
 	if (size < data_size || size < offsets_size) {
 		binder_user_error("binder: %d: got transaction with invalid "
@@ -821,6 +839,7 @@ static struct binder_buffer *binder_alloc_buf(struct binder_proc *proc,
 		     "%p\n", proc->pid, size, buffer);
 	buffer->data_size = data_size;
 	buffer->offsets_size = offsets_size;
+	buffer->extra_buffers_size = extra_buffers_size;
 	buffer->async_transaction = is_async;
 	if (is_async) {
 		proc->free_async_space -= size + sizeof(struct binder_buffer);
@@ -1011,7 +1030,7 @@ static int binder_inc_node(struct binder_node *node, int strong, int internal,
 		if (internal) {
 			if (target_list == NULL &&
 			    node->internal_strong_refs == 0 &&
-			    !(node == binder_context_mgr_node &&
+			    !(node == node->proc->context->binder_context_mgr_node &&
 			    node->has_strong_ref)) {
 				printk(KERN_ERR "binder: invalid inc strong "
 					"node for %d\n", node->debug_id);
@@ -1131,7 +1150,7 @@ static struct binder_ref *binder_get_ref_for_node(struct binder_proc *proc,
 	rb_link_node(&new_ref->rb_node_node, parent, p);
 	rb_insert_color(&new_ref->rb_node_node, &proc->refs_by_node);
 
-	new_ref->desc = (node == binder_context_mgr_node) ? 0 : 1;
+	new_ref->desc = (node == node->proc->context->binder_context_mgr_node) ? 0 : 1;
 	for (n = rb_first(&proc->refs_by_desc); n != NULL; n = rb_next(n)) {
 		ref = rb_entry(n, struct binder_ref, rb_node_desc);
 		if (ref->desc > new_ref->desc)
@@ -1389,6 +1408,34 @@ static void binder_transaction_buffer_release(struct binder_proc *proc,
 				task_close_fd(proc, fp->handle);
 			break;
 
+		case BINDER_TYPE_PTR:
+			break;
+
+		case BINDER_TYPE_FDA: {
+			struct binder_fd_array_object *fda =
+				(struct binder_fd_array_object *)fp;
+			struct binder_buffer_object *parent;
+			size_t *off_start = (size_t *)(buffer->data +
+				ALIGN(buffer->data_size, sizeof(void *)));
+			size_t num_valid = ((u8 *)offp - (u8 *)off_start) / sizeof(size_t);
+			if (!failed_at)
+				break;
+			if (fda->parent >= num_valid)
+				break;
+			parent = (struct binder_buffer_object *)
+				(buffer->data + off_start[fda->parent]);
+			if (parent->hdr.type == BINDER_TYPE_PTR &&
+			    parent->buffer &&
+			    fda->parent_offset + fda->num_fds * sizeof(int) <= parent->length) {
+				uintptr_t kaddr = (uintptr_t)parent->buffer -
+					proc->user_buffer_offset;
+				int *fd_arr = (int *)(kaddr + fda->parent_offset);
+				size_t i;
+				for (i = 0; i < fda->num_fds; i++)
+					task_close_fd(proc, fd_arr[i]);
+			}
+		} break;
+
 		default:
 			printk(KERN_ERR "binder: transaction release %d bad "
 			       "object type %lx\n", debug_id, fp->type);
@@ -1399,11 +1446,13 @@ static void binder_transaction_buffer_release(struct binder_proc *proc,
 
 static void binder_transaction(struct binder_proc *proc,
 			       struct binder_thread *thread,
-			       struct binder_transaction_data *tr, int reply)
+			       struct binder_transaction_data *tr, int reply,
+			       size_t extra_buffers_size)
 {
 	struct binder_transaction *t;
 	struct binder_work *tcomplete;
 	size_t *offp, *off_end;
+	u8 *sg_bufp, *sg_buf_end;
 	struct binder_proc *target_proc;
 	struct binder_thread *target_thread = NULL;
 	struct binder_node *target_node = NULL;
@@ -1477,7 +1526,7 @@ static void binder_transaction(struct binder_proc *proc,
 			}
 			target_node = ref->node;
 		} else {
-			target_node = binder_context_mgr_node;
+			target_node = proc->context->binder_context_mgr_node;
 			if (target_node == NULL) {
 				return_error = BR_DEAD_REPLY;
 				goto err_no_context_mgr_node;
@@ -1569,7 +1618,8 @@ static void binder_transaction(struct binder_proc *proc,
 	trace_binder_transaction(reply, t, target_node);
 
 	t->buffer = binder_alloc_buf(target_proc, tr->data_size,
-		tr->offsets_size, !reply && (t->flags & TF_ONE_WAY));
+		tr->offsets_size, extra_buffers_size,
+		!reply && (t->flags & TF_ONE_WAY));
 	if (t->buffer == NULL) {
 		return_error = BR_FAILED_REPLY;
 		goto err_binder_alloc_buf_failed;
@@ -1583,6 +1633,8 @@ static void binder_transaction(struct binder_proc *proc,
 		binder_inc_node(target_node, 1, 0, NULL);
 
 	offp = (size_t *)(t->buffer->data + ALIGN(tr->data_size, sizeof(void *)));
+	sg_bufp = (u8 *)offp + ALIGN(tr->offsets_size, sizeof(void *));
+	sg_buf_end = sg_bufp + extra_buffers_size;
 
 	if (copy_from_user(t->buffer->data, tr->data.ptr.buffer, tr->data_size)) {
 		binder_user_error("binder: %d:%d got transaction with invalid "
@@ -1738,6 +1790,114 @@ static void binder_transaction(struct binder_proc *proc,
 			fp->handle = target_fd;
 		} break;
 
+		case BINDER_TYPE_PTR: {
+			struct binder_buffer_object *bp =
+				(struct binder_buffer_object *)fp;
+			size_t aligned_len;
+			void *dst_user_ptr;
+
+			sg_bufp = (u8 *)ALIGN((uintptr_t)sg_bufp, sizeof(void *));
+			aligned_len = bp->length;
+			if (sg_bufp + aligned_len > sg_buf_end ||
+			    sg_bufp + aligned_len < sg_bufp) {
+				binder_user_error("binder: %d:%d got transaction with "
+					"buffer size overflow\n",
+					proc->pid, thread->pid);
+				return_error = BR_FAILED_REPLY;
+				goto err_bad_offset;
+			}
+			if (bp->length > 0 &&
+			    copy_from_user(sg_bufp, (void __user *)bp->buffer, bp->length)) {
+				binder_user_error("binder: %d:%d got transaction with invalid "
+					"PTR buffer\n", proc->pid, thread->pid);
+				return_error = BR_FAILED_REPLY;
+				goto err_copy_data_failed;
+			}
+			dst_user_ptr = (void *)((uintptr_t)sg_bufp +
+				target_proc->user_buffer_offset);
+			bp->buffer = dst_user_ptr;
+			sg_bufp += aligned_len;
+
+			if (bp->flags & BINDER_BUFFER_HAS_PARENT) {
+				size_t *off_start = (size_t *)(t->buffer->data +
+					ALIGN(tr->data_size, sizeof(void *)));
+				size_t num_valid = ((u8 *)offp - (u8 *)off_start) / sizeof(size_t);
+				struct binder_buffer_object *parent;
+				uintptr_t parent_kaddr;
+
+				if (bp->parent >= num_valid) {
+					return_error = BR_FAILED_REPLY;
+					goto err_bad_offset;
+				}
+				parent = (struct binder_buffer_object *)
+					(t->buffer->data + off_start[bp->parent]);
+				if (parent->hdr.type != BINDER_TYPE_PTR ||
+				    !IS_ALIGNED(bp->parent_offset, sizeof(void *)) ||
+				    bp->parent_offset + sizeof(void *) > parent->length ||
+				    bp->parent_offset + sizeof(void *) < bp->parent_offset) {
+					return_error = BR_FAILED_REPLY;
+					goto err_bad_offset;
+				}
+				parent_kaddr = (uintptr_t)parent->buffer -
+					target_proc->user_buffer_offset;
+				*(void **)(parent_kaddr + bp->parent_offset) = dst_user_ptr;
+			}
+		} break;
+
+		case BINDER_TYPE_FDA: {
+			struct binder_fd_array_object *fda =
+				(struct binder_fd_array_object *)fp;
+			size_t *off_start = (size_t *)(t->buffer->data +
+				ALIGN(tr->data_size, sizeof(void *)));
+			size_t num_valid = ((u8 *)offp - (u8 *)off_start) / sizeof(size_t);
+			struct binder_buffer_object *parent;
+			uintptr_t parent_kaddr;
+			int *fd_arr;
+			size_t i;
+
+			if (reply) {
+				if (!(in_reply_to->flags & TF_ACCEPT_FDS)) {
+					return_error = BR_FAILED_REPLY;
+					goto err_fd_not_allowed;
+				}
+			} else if (!target_node->accept_fds) {
+				return_error = BR_FAILED_REPLY;
+				goto err_fd_not_allowed;
+			}
+			if (fda->parent >= num_valid) {
+				return_error = BR_FAILED_REPLY;
+				goto err_bad_offset;
+			}
+			parent = (struct binder_buffer_object *)
+				(t->buffer->data + off_start[fda->parent]);
+			if (parent->hdr.type != BINDER_TYPE_PTR ||
+			    !IS_ALIGNED(fda->parent_offset, sizeof(int)) ||
+			    fda->parent_offset + fda->num_fds * sizeof(int) > parent->length ||
+			    fda->parent_offset + fda->num_fds * sizeof(int) < fda->parent_offset) {
+				return_error = BR_FAILED_REPLY;
+				goto err_bad_offset;
+			}
+			parent_kaddr = (uintptr_t)parent->buffer -
+				target_proc->user_buffer_offset;
+			fd_arr = (int *)(parent_kaddr + fda->parent_offset);
+			for (i = 0; i < fda->num_fds; i++) {
+				struct file *file = fget(fd_arr[i]);
+				int target_fd;
+				if (!file) {
+					return_error = BR_FAILED_REPLY;
+					goto err_fget_failed;
+				}
+				target_fd = task_get_unused_fd_flags(target_proc, O_CLOEXEC);
+				if (target_fd < 0) {
+					fput(file);
+					return_error = BR_FAILED_REPLY;
+					goto err_get_unused_fd_failed;
+				}
+				task_fd_install(target_proc, target_fd, file);
+				fd_arr[i] = target_fd;
+			}
+		} break;
+
 		default:
 			binder_user_error("binder: %d:%d got transactio"
 				"n with invalid object type, %lx\n",
@@ -1844,10 +2004,10 @@ int binder_thread_write(struct binder_proc *proc, struct binder_thread *thread,
 			if (get_user(target, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
-			if (target == 0 && binder_context_mgr_node &&
+			if (target == 0 && proc->context->binder_context_mgr_node &&
 			    (cmd == BC_INCREFS || cmd == BC_ACQUIRE)) {
 				ref = binder_get_ref_for_node(proc,
-					       binder_context_mgr_node);
+					       proc->context->binder_context_mgr_node);
 				if (ref->desc != target) {
 					binder_user_error("binder: %d:"
 						"%d tried to acquire "
@@ -2009,7 +2169,19 @@ int binder_thread_write(struct binder_proc *proc, struct binder_thread *thread,
 			if (copy_from_user(&tr, ptr, sizeof(tr)))
 				return -EFAULT;
 			ptr += sizeof(tr);
-			binder_transaction(proc, thread, &tr, cmd == BC_REPLY);
+			binder_transaction(proc, thread, &tr, cmd == BC_REPLY, 0);
+			break;
+		}
+
+		case BC_TRANSACTION_SG:
+		case BC_REPLY_SG: {
+			struct binder_transaction_data_sg tr;
+
+			if (copy_from_user(&tr, ptr, sizeof(tr)))
+				return -EFAULT;
+			ptr += sizeof(tr);
+			binder_transaction(proc, thread, &tr.tr,
+					   cmd == BC_REPLY_SG, tr.buffers_size);
 			break;
 		}
 
@@ -2771,31 +2943,31 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		}
 		break;
 	case BINDER_SET_CONTEXT_MGR:
-		if (binder_context_mgr_node != NULL) {
+		if (proc->context->binder_context_mgr_node != NULL) {
 			printk(KERN_ERR "binder: BINDER_SET_CONTEXT_MGR already set\n");
 			ret = -EBUSY;
 			goto err;
 		}
-		if (binder_context_mgr_uid != -1) {
-			if (binder_context_mgr_uid != current->cred->euid) {
+		if (proc->context->binder_context_mgr_uid != -1) {
+			if (proc->context->binder_context_mgr_uid != current->cred->euid) {
 				printk(KERN_ERR "binder: BINDER_SET_"
 				       "CONTEXT_MGR bad uid %d != %d\n",
 				       current->cred->euid,
-				       binder_context_mgr_uid);
+				       proc->context->binder_context_mgr_uid);
 				ret = -EPERM;
 				goto err;
 			}
 		} else
-			binder_context_mgr_uid = current->cred->euid;
-		binder_context_mgr_node = binder_new_node(proc, NULL, NULL);
-		if (binder_context_mgr_node == NULL) {
+			proc->context->binder_context_mgr_uid = current->cred->euid;
+		proc->context->binder_context_mgr_node = binder_new_node(proc, NULL, NULL);
+		if (proc->context->binder_context_mgr_node == NULL) {
 			ret = -ENOMEM;
 			goto err;
 		}
-		binder_context_mgr_node->local_weak_refs++;
-		binder_context_mgr_node->local_strong_refs++;
-		binder_context_mgr_node->has_strong_ref = 1;
-		binder_context_mgr_node->has_weak_ref = 1;
+		proc->context->binder_context_mgr_node->local_weak_refs++;
+		proc->context->binder_context_mgr_node->local_strong_refs++;
+		proc->context->binder_context_mgr_node->has_strong_ref = 1;
+		proc->context->binder_context_mgr_node->has_weak_ref = 1;
 		break;
 	case BINDER_THREAD_EXIT:
 		binder_debug(BINDER_DEBUG_THREADS, "binder: %d:%d exit\n",
@@ -2976,6 +3148,12 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	hlist_add_head(&proc->proc_node, &binder_procs);
 	proc->pid = current->group_leader->pid;
 	INIT_LIST_HEAD(&proc->delivered_death);
+	{
+		struct binder_device *binder_dev;
+		binder_dev = container_of(filp->private_data,
+					  struct binder_device, miscdev);
+		proc->context = &binder_dev->context;
+	}
 	filp->private_data = proc;
 
 	binder_unlock(__func__);
@@ -3038,11 +3216,12 @@ static void binder_deferred_release(struct binder_proc *proc)
 	BUG_ON(proc->files);
 
 	hlist_del(&proc->proc_node);
-	if (binder_context_mgr_node && binder_context_mgr_node->proc == proc) {
+	if (proc->context->binder_context_mgr_node &&
+	    proc->context->binder_context_mgr_node->proc == proc) {
 		binder_debug(BINDER_DEBUG_DEAD_BINDER,
 			     "binder_release: %d context_mgr_node gone\n",
 			     proc->pid);
-		binder_context_mgr_node = NULL;
+		proc->context->binder_context_mgr_node = NULL;
 	}
 
 	threads = 0;
@@ -3419,7 +3598,9 @@ static const char *binder_command_strings[] = {
 	"BC_EXIT_LOOPER",
 	"BC_REQUEST_DEATH_NOTIFICATION",
 	"BC_CLEAR_DEATH_NOTIFICATION",
-	"BC_DEAD_BINDER_DONE"
+	"BC_DEAD_BINDER_DONE",
+	"BC_TRANSACTION_SG",
+	"BC_REPLY_SG"
 };
 
 static const char *binder_objstat_strings[] = {
@@ -3630,20 +3811,44 @@ static const struct file_operations binder_fops = {
 	.release = binder_release,
 };
 
-static struct miscdevice binder_miscdev = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "binder",
-	.fops = &binder_fops
-};
-
 BINDER_DEBUG_ENTRY(state);
 BINDER_DEBUG_ENTRY(stats);
 BINDER_DEBUG_ENTRY(transactions);
 BINDER_DEBUG_ENTRY(transaction_log);
 
-static int __init binder_init(void)
+static int __init init_binder_device(const char *name)
 {
 	int ret;
+	struct binder_device *binder_device;
+
+	binder_device = kzalloc(sizeof(*binder_device), GFP_KERNEL);
+	if (!binder_device)
+		return -ENOMEM;
+
+	binder_device->miscdev.fops = &binder_fops;
+	binder_device->miscdev.minor = MISC_DYNAMIC_MINOR;
+	binder_device->miscdev.name = name;
+
+	binder_device->context.binder_context_mgr_uid = -1;
+	binder_device->context.name = name;
+
+	ret = misc_register(&binder_device->miscdev);
+	if (ret < 0) {
+		kfree(binder_device);
+		return ret;
+	}
+
+	hlist_add_head(&binder_device->hlist, &binder_devices);
+	pr_info("binder: registered /dev/%s\n", name);
+	return 0;
+}
+
+static int __init binder_init(void)
+{
+	int ret = 0;
+	char *device_names, *device_name;
+	struct binder_device *device;
+	struct hlist_node *pos, *tmp;
 
 	binder_deferred_workqueue = create_singlethread_workqueue("binder");
 	if (!binder_deferred_workqueue)
@@ -3653,7 +3858,25 @@ static int __init binder_init(void)
 	if (binder_debugfs_dir_entry_root)
 		binder_debugfs_dir_entry_proc = debugfs_create_dir("proc",
 						 binder_debugfs_dir_entry_root);
-	ret = misc_register(&binder_miscdev);
+
+	if (binder_devices_param && binder_devices_param[0]) {
+		device_names = kstrdup(binder_devices_param, GFP_KERNEL);
+		if (!device_names) {
+			ret = -ENOMEM;
+			goto err_alloc_names;
+		}
+		while ((device_name = strsep(&device_names, ","))) {
+			if (!*device_name)
+				continue;
+			ret = init_binder_device(device_name);
+			if (ret)
+				goto err_init_binder_device_failed;
+		}
+	} else {
+		ret = init_binder_device("binder");
+		if (ret)
+			goto err_init_binder_device_failed;
+	}
 	if (binder_debugfs_dir_entry_root) {
 		debugfs_create_file("state",
 				    S_IRUGO,
@@ -3681,6 +3904,15 @@ static int __init binder_init(void)
 				    &binder_transaction_log_failed,
 				    &binder_transaction_log_fops);
 	}
+	return ret;
+
+err_init_binder_device_failed:
+	hlist_for_each_entry_safe(device, pos, tmp, &binder_devices, hlist) {
+		misc_deregister(&device->miscdev);
+		hlist_del(&device->hlist);
+		kfree(device);
+	}
+err_alloc_names:
 	return ret;
 }
 

@@ -445,8 +445,14 @@ ENTRY(vector_swi)
 #ifdef CONFIG_SECCOMP
 	tst	r10, #_TIF_SECCOMP
 	beq	1f
+	str	scno, [tsk, #TI_SYSCALL]
 	mov	r0, scno
-	bl	__secure_computing	
+	bl	__secure_computing
+	cmp	r0, #0
+	beq	3f
+	add	sp, sp, #S_OFF
+	b	ret_fast_syscall
+3:
 	add	r0, sp, #S_R0 + S_OFF		@ pointer to regs
 	ldmia	r0, {r0 - r3}			@ have to reload r0 - r3
 1:
