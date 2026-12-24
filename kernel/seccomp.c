@@ -417,11 +417,15 @@ static long seccomp_attach_filter(unsigned int flags,
 static void seccomp_send_sigsys(int syscall, int reason)
 {
 	struct siginfo info;
+	struct pt_regs *regs = task_pt_regs(current);
 
 	memset(&info, 0, sizeof(info));
 	info.si_signo = SIGSYS;
 	info.si_code = SYS_SECCOMP;
+	info.si_call_addr = (void __user *)instruction_pointer(regs);
 	info.si_errno = reason;
+	info.si_arch = syscall_get_arch(current, regs);
+	info.si_syscall = syscall;
 	force_sig_info(SIGSYS, &info, current);
 }
 
@@ -438,13 +442,14 @@ static int __secure_computing_filter(int this_syscall)
 	case SECCOMP_RET_ALLOW:
 		return 0;
 	case SECCOMP_RET_ERRNO:
+		if (data > MAX_ERRNO)
+			data = MAX_ERRNO;
 		syscall_set_return_value(current, task_pt_regs(current),
 					 -data, 0);
 		return -1;
 	case SECCOMP_RET_TRAP:
+		syscall_rollback(current, task_pt_regs(current));
 		seccomp_send_sigsys(this_syscall, data);
-		syscall_set_return_value(current, task_pt_regs(current),
-					 -ENOSYS, 0);
 		return -1;
 	case SECCOMP_RET_TRACE:
 		syscall_set_return_value(current, task_pt_regs(current),

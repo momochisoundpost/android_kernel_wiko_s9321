@@ -451,7 +451,8 @@ ENTRY(vector_swi)
 	cmp	r0, #0
 	beq	3f
 	add	sp, sp, #S_OFF
-	b	ret_fast_syscall
+	mov	why, #0				@ no longer a real syscall
+	b	ret_slow_syscall
 3:
 	add	r0, sp, #S_R0 + S_OFF		@ pointer to regs
 	ldmia	r0, {r0 - r3}			@ have to reload r0 - r3
