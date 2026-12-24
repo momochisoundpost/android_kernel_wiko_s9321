@@ -687,7 +687,7 @@ static bool ap3220_restore_state(struct ap3220_chip *chip)
 int ap3220_read_ps(struct ap3220_chip *chip, u16 *data)
 {
 	int res;
-	u8 databuf[2];
+	u8 databuf[2] = {0};
 	u16 ps_l, ps_h;
 	u16 ps_val = 0;
 	
@@ -731,7 +731,7 @@ READ_PS_EXIT_ERR:
 long ap3220_read_als(struct ap3220_chip *chip, u16 *data)
 {
 	long res;
-	u8 databuf[2];
+	u8 databuf[2] = {0};
 //	APS_FUN(f);
 	
 	res = ap3220_read(chip, AP3220_REG_SYS_ALS_DATA_LOW,&databuf[0]);
