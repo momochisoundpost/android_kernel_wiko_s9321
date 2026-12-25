@@ -663,7 +663,7 @@ void cond_compute_av(struct avtab *ctab, struct avtab_key *key,
 		    (node->key.specified & (AVTAB_AUDITALLOW|AVTAB_ENABLED)))
 			avd->auditallow |= node->datum.u.data;
 		if ((node->key.specified & AVTAB_ENABLED) &&
-				(node->key.specified & AVTAB_OP))
+				(node->key.specified & AVTAB_XPERMS))
 			services_compute_operation_type(ops, node);
 	}
 	return;

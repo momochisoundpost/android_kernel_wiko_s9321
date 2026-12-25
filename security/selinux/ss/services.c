@@ -615,7 +615,7 @@ static void type_attribute_bounds_av(struct context *scontext,
 	}
 }
 
-/* flag ioctl types that have operation permissions */
+/* flag ioctl types that have extended permissions */
 void services_compute_operation_type(
 		struct operation *ops,
 		struct avtab_node *node)
@@ -623,19 +623,18 @@ void services_compute_operation_type(
 	u8 type;
 	unsigned int i;
 
-	if (node->key.specified & AVTAB_OPTYPE) {
-		/* if allowing one or more complete types */
+	if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
+		/* if allowing one or more complete drivers */
 		for (i = 0; i < ARRAY_SIZE(ops->type); i++)
-			ops->type[i] |= node->datum.u.ops->op.perms[i];
-	} else {
-		/* if allowing operations within a type */
-		type = node->datum.u.ops->type;
+			ops->type[i] |= node->datum.u.xperms->perms.p[i];
+	} else if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLFUNCTION) {
+		/* if allowing operations within a driver */
+		type = node->datum.u.xperms->driver;
 		security_operation_set(ops->type, type);
 	}
 
 	/* If no ioctl commands are allowed, ignore auditallow and auditdeny */
-	if (node->key.specified & AVTAB_OPTYPE_ALLOWED ||
-			node->key.specified & AVTAB_OPNUM_ALLOWED)
+	if (node->key.specified & AVTAB_XPERMS_ALLOWED)
 		ops->len = 1;
 }
 
@@ -679,7 +678,7 @@ static void context_struct_compute_av(struct context *scontext,
 	 * this permission check, then use it.
 	 */
 	avkey.target_class = tclass;
-	avkey.specified = AVTAB_AV | AVTAB_OP;
+	avkey.specified = AVTAB_AV | AVTAB_XPERMS;
 	sattr = flex_array_get(policydb.type_attr_map_array, scontext->type - 1);
 	BUG_ON(!sattr);
 	tattr = flex_array_get(policydb.type_attr_map_array, tcontext->type - 1);
@@ -697,7 +696,7 @@ static void context_struct_compute_av(struct context *scontext,
 					avd->auditallow |= node->datum.u.data;
 				else if (node->key.specified == AVTAB_AUDITDENY)
 					avd->auditdeny &= node->datum.u.data;
-				else if (ops && (node->key.specified & AVTAB_OP))
+				else if (ops && (node->key.specified & AVTAB_XPERMS))
 					services_compute_operation_type(ops, node);
 			}
 
@@ -937,43 +936,45 @@ void services_compute_operation_num(struct operation_decision *od,
 					struct avtab_node *node)
 {
 	unsigned int i;
+	struct avtab_extended_perms *xperms = node->datum.u.xperms;
 
-	if (node->key.specified & AVTAB_OPNUM) {
-		if (od->type != node->datum.u.ops->type)
+	if (xperms->specified == AVTAB_XPERMS_IOCTLFUNCTION) {
+		if (od->type != xperms->driver)
+			return;
+	} else if (xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
+		if (!security_operation_test(xperms->perms.p, od->type))
 			return;
 	} else {
-		if (!security_operation_test(node->datum.u.ops->op.perms,
-					od->type))
-			return;
+		BUG();
 	}
 
-	if (node->key.specified == AVTAB_OPTYPE_ALLOWED) {
+	if (node->key.specified & AVTAB_XPERMS_ALLOWED) {
 		od->specified |= OPERATION_ALLOWED;
-		memset(od->allowed->perms, 0xff,
-				sizeof(od->allowed->perms));
-	} else if (node->key.specified == AVTAB_OPTYPE_AUDITALLOW) {
+		if (xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
+			memset(od->allowed->perms, 0xff,
+					sizeof(od->allowed->perms));
+		} else {
+			for (i = 0; i < ARRAY_SIZE(od->allowed->perms); i++)
+				od->allowed->perms[i] |= xperms->perms.p[i];
+		}
+	} else if (node->key.specified & AVTAB_XPERMS_AUDITALLOW) {
 		od->specified |= OPERATION_AUDITALLOW;
-		memset(od->auditallow->perms, 0xff,
-				sizeof(od->auditallow->perms));
-	} else if (node->key.specified == AVTAB_OPTYPE_DONTAUDIT) {
+		if (xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
+			memset(od->auditallow->perms, 0xff,
+					sizeof(od->auditallow->perms));
+		} else {
+			for (i = 0; i < ARRAY_SIZE(od->auditallow->perms); i++)
+				od->auditallow->perms[i] |= xperms->perms.p[i];
+		}
+	} else if (node->key.specified & AVTAB_XPERMS_DONTAUDIT) {
 		od->specified |= OPERATION_DONTAUDIT;
-		memset(od->dontaudit->perms, 0xff,
-				sizeof(od->dontaudit->perms));
-	} else if (node->key.specified == AVTAB_OPNUM_ALLOWED) {
-		od->specified |= OPERATION_ALLOWED;
-		for (i = 0; i < ARRAY_SIZE(od->allowed->perms); i++)
-			od->allowed->perms[i] |=
-					node->datum.u.ops->op.perms[i];
-	} else if (node->key.specified == AVTAB_OPNUM_AUDITALLOW) {
-		od->specified |= OPERATION_AUDITALLOW;
-		for (i = 0; i < ARRAY_SIZE(od->auditallow->perms); i++)
-			od->auditallow->perms[i] |=
-					node->datum.u.ops->op.perms[i];
-	} else if (node->key.specified == AVTAB_OPNUM_DONTAUDIT) {
-		od->specified |= OPERATION_DONTAUDIT;
-		for (i = 0; i < ARRAY_SIZE(od->dontaudit->perms); i++)
-			od->dontaudit->perms[i] |=
-					node->datum.u.ops->op.perms[i];
+		if (xperms->specified == AVTAB_XPERMS_IOCTLDRIVER) {
+			memset(od->dontaudit->perms, 0xff,
+					sizeof(od->dontaudit->perms));
+		} else {
+			for (i = 0; i < ARRAY_SIZE(od->dontaudit->perms); i++)
+				od->dontaudit->perms[i] |= xperms->perms.p[i];
+		}
 	} else {
 		BUG();
 	}
@@ -1032,7 +1033,7 @@ void security_compute_operation(u32 ssid,
 	}
 
 	avkey.target_class = tclass;
-	avkey.specified = AVTAB_OP;
+	avkey.specified = AVTAB_XPERMS;
 	sattr = flex_array_get(policydb.type_attr_map_array,
 				scontext->type - 1);
 	BUG_ON(!sattr);
