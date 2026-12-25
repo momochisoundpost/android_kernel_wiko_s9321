@@ -1418,21 +1418,27 @@ static void binder_transaction_buffer_release(struct binder_proc *proc,
 			size_t *off_start = (size_t *)(buffer->data +
 				ALIGN(buffer->data_size, sizeof(void *)));
 			size_t num_valid = ((u8 *)offp - (u8 *)off_start) / sizeof(size_t);
-			if (!failed_at)
-				break;
+			/*
+			 * Unlike BINDER_TYPE_FD, libhwbinder relies on the kernel
+			 * to close BINDER_TYPE_FDA fds on BC_FREE_BUFFER as well as
+			 * on failed transactions.
+			 */
 			if (fda->parent >= num_valid)
 				break;
 			parent = (struct binder_buffer_object *)
 				(buffer->data + off_start[fda->parent]);
 			if (parent->hdr.type == BINDER_TYPE_PTR &&
 			    parent->buffer &&
-			    fda->parent_offset + fda->num_fds * sizeof(int) <= parent->length) {
+			    fda->parent_offset <= parent->length &&
+			    fda->num_fds <= (parent->length - fda->parent_offset) / sizeof(int)) {
 				uintptr_t kaddr = (uintptr_t)parent->buffer -
 					proc->user_buffer_offset;
 				int *fd_arr = (int *)(kaddr + fda->parent_offset);
 				size_t i;
-				for (i = 0; i < fda->num_fds; i++)
-					task_close_fd(proc, fd_arr[i]);
+				for (i = 0; i < fda->num_fds; i++) {
+					if (fd_arr[i] >= 0)
+						task_close_fd(proc, fd_arr[i]);
+				}
 			}
 		} break;
 
