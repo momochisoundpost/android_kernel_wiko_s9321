@@ -26,6 +26,8 @@
 #define SYNAPTICS_DSX_DRIVER_VERSION 0x1006
 
 #include <linux/version.h>
+#include <linux/wakelock.h>
+#include <linux/spinlock.h>
 #ifdef CONFIG_HAS_EARLYSUSPEND
 #include <linux/earlysuspend.h>
 #endif
@@ -293,6 +295,22 @@ struct synaptics_rmi4_data {
 			unsigned char *data, unsigned short length);
 	int (*irq_enable)(struct synaptics_rmi4_data *rmi4_data, bool enable);
 	int (*reset_device)(struct synaptics_rmi4_data *rmi4_data);
+	/* Toggleable Doze-Mode Double-Tap to Wake (DT2W) */
+	struct mutex dt2w_mutex;
+	spinlock_t dt2w_lock;
+	struct wake_lock dt2w_wl;
+	bool dt2w_enable;
+	bool dt2w_active;
+	bool irq_wake_enabled;
+	bool screen_off;
+	bool dt2w_finger_down;
+	bool dt2w_multi_touch;
+	bool dt2w_have_first_tap;
+	int dt2w_down_x;
+	int dt2w_down_y;
+	int dt2w_first_x;
+	int dt2w_first_y;
+	unsigned long dt2w_first_jiffies;
 };
 
 enum exp_fn {

@@ -24,6 +24,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/input.h>
 #include <linux/gpio.h>
 #include <linux/regulator/consumer.h>
@@ -87,6 +88,12 @@ static void create_virtual_key();
 #define SENSOR_SLEEP (1 << 0)
 #define NO_SLEEP_OFF (0 << 2)
 #define NO_SLEEP_ON (1 << 2)
+
+#define DT2W_MAX_INTERVAL_MS 350
+#define DT2W_MAX_DELTA_PX    180
+#define DT2W_PALM_MAX_W      12
+#define DT2W_WAKELOCK_MS     450
+#define DT2W_WAKEUP_WL_MS    500
 
 enum device_status {
 	STATUS_NO_ERROR = 0x00,
@@ -811,6 +818,87 @@ exit:
  * necessary coordinate manipulation, reports the finger data to
  * the input subsystem, and returns the number of fingers detected.
  */
+static void synaptics_dt2w_reset_state_locked(struct synaptics_rmi4_data *rmi4_data)
+{
+	rmi4_data->dt2w_finger_down = false;
+	rmi4_data->dt2w_multi_touch = false;
+	rmi4_data->dt2w_have_first_tap = false;
+	rmi4_data->dt2w_down_x = 0;
+	rmi4_data->dt2w_down_y = 0;
+	rmi4_data->dt2w_first_x = 0;
+	rmi4_data->dt2w_first_y = 0;
+	rmi4_data->dt2w_first_jiffies = 0;
+}
+
+static void synaptics_dt2w_handle_touch(struct synaptics_rmi4_data *rmi4_data,
+		unsigned char active_fingers, int x, int y, int wx, int wy)
+{
+	unsigned long flags;
+	bool trigger_wakeup = false;
+	bool take_tap_wl = false;
+
+	spin_lock_irqsave(&rmi4_data->dt2w_lock, flags);
+	if (!rmi4_data->dt2w_active) {
+		spin_unlock_irqrestore(&rmi4_data->dt2w_lock, flags);
+		return;
+	}
+
+	if (active_fingers > 1 ||
+	    (active_fingers == 1 && (wx > DT2W_PALM_MAX_W || wy > DT2W_PALM_MAX_W))) {
+		rmi4_data->dt2w_multi_touch = true;
+		rmi4_data->dt2w_have_first_tap = false;
+	} else if (active_fingers == 1) {
+		if (!rmi4_data->dt2w_multi_touch && !rmi4_data->dt2w_finger_down) {
+			rmi4_data->dt2w_finger_down = true;
+			rmi4_data->dt2w_down_x = x;
+			rmi4_data->dt2w_down_y = y;
+			take_tap_wl = true;
+		} else if (!rmi4_data->dt2w_multi_touch && rmi4_data->dt2w_finger_down) {
+			if (abs(x - rmi4_data->dt2w_down_x) > DT2W_MAX_DELTA_PX ||
+			    abs(y - rmi4_data->dt2w_down_y) > DT2W_MAX_DELTA_PX) {
+				rmi4_data->dt2w_multi_touch = true;
+				rmi4_data->dt2w_have_first_tap = false;
+			}
+		}
+	} else {
+		/* All fingers lifted */
+		if (rmi4_data->dt2w_finger_down && !rmi4_data->dt2w_multi_touch) {
+			unsigned long now = jiffies;
+			if (rmi4_data->dt2w_have_first_tap &&
+			    time_before_eq(now, rmi4_data->dt2w_first_jiffies +
+					   msecs_to_jiffies(DT2W_MAX_INTERVAL_MS)) &&
+			    abs(rmi4_data->dt2w_down_x - rmi4_data->dt2w_first_x) <= DT2W_MAX_DELTA_PX &&
+			    abs(rmi4_data->dt2w_down_y - rmi4_data->dt2w_first_y) <= DT2W_MAX_DELTA_PX) {
+				synaptics_dt2w_reset_state_locked(rmi4_data);
+				trigger_wakeup = true;
+			} else {
+				rmi4_data->dt2w_have_first_tap = true;
+				rmi4_data->dt2w_first_x = rmi4_data->dt2w_down_x;
+				rmi4_data->dt2w_first_y = rmi4_data->dt2w_down_y;
+				rmi4_data->dt2w_first_jiffies = now;
+				take_tap_wl = true;
+			}
+		}
+		rmi4_data->dt2w_finger_down = false;
+		rmi4_data->dt2w_multi_touch = false;
+	}
+	spin_unlock_irqrestore(&rmi4_data->dt2w_lock, flags);
+
+	if (trigger_wakeup) {
+		wake_lock_timeout(&rmi4_data->dt2w_wl,
+				msecs_to_jiffies(DT2W_WAKEUP_WL_MS));
+		input_report_key(rmi4_data->input_dev, KEY_WAKEUP, 1);
+		input_sync(rmi4_data->input_dev);
+		input_report_key(rmi4_data->input_dev, KEY_WAKEUP, 0);
+		input_sync(rmi4_data->input_dev);
+		dev_info(&rmi4_data->i2c_client->dev,
+			"dt2w: double-tap detected, injected KEY_WAKEUP\n");
+	} else if (take_tap_wl) {
+		wake_lock_timeout(&rmi4_data->dt2w_wl,
+				msecs_to_jiffies(DT2W_WAKELOCK_MS));
+	}
+}
+
 static int synaptics_rmi4_f11_abs_report(struct synaptics_rmi4_data *rmi4_data,
 		struct synaptics_rmi4_fn *fhandler)
 {
@@ -827,11 +915,13 @@ static int synaptics_rmi4_f11_abs_report(struct synaptics_rmi4_data *rmi4_data,
 	unsigned char data[F11_STD_DATA_LEN];
 	unsigned short data_addr;
 	unsigned short data_offset;
-	int x;
-	int y;
-	int wx;
-	int wy;
+	int x = 0;
+	int y = 0;
+	int wx = 0;
+	int wy = 0;
 	int z;
+	unsigned long flags;
+	bool dt2w_active;
 
 	/*
 	 * The number of finger status registers is determined by the
@@ -850,6 +940,51 @@ static int synaptics_rmi4_f11_abs_report(struct synaptics_rmi4_data *rmi4_data,
 			num_of_finger_status_regs);
 	if (retval < 0)
 		return 0;
+
+	spin_lock_irqsave(&rmi4_data->dt2w_lock, flags);
+	dt2w_active = rmi4_data->dt2w_active;
+	spin_unlock_irqrestore(&rmi4_data->dt2w_lock, flags);
+
+	if (dt2w_active) {
+		unsigned char active_fingers = 0;
+		unsigned char single_finger = 0;
+
+		for (finger = 0; finger < fingers_supported; finger++) {
+			reg_index = finger / 4;
+			finger_shift = (finger % 4) * 2;
+			finger_status = (finger_status_reg[reg_index] >> finger_shift)
+					& MASK_2BIT;
+			if (finger_status) {
+				active_fingers++;
+				single_finger = finger;
+			}
+		}
+
+		if (active_fingers == 1) {
+			data_offset = data_addr +
+					num_of_finger_status_regs +
+					(single_finger * data_reg_blk_size);
+			retval = synaptics_rmi4_i2c_read(rmi4_data,
+					data_offset,
+					data,
+					data_reg_blk_size);
+			if (retval < 0)
+				return 0;
+
+			x = (data[0] << 4) | (data[2] & MASK_4BIT);
+			y = (data[1] << 4) | ((data[2] >> 4) & MASK_4BIT);
+			wx = (data[3] & MASK_4BIT);
+			wy = (data[3] >> 4) & MASK_4BIT;
+
+			if (rmi4_data->flip_x)
+				x = rmi4_data->sensor_max_x - x;
+			if (rmi4_data->flip_y)
+				y = rmi4_data->sensor_max_y - y;
+		}
+
+		synaptics_dt2w_handle_touch(rmi4_data, active_fingers, x, y, wx, wy);
+		return 0;
+	}
 
 	for (finger = 0; finger < fingers_supported; finger++) {
 		reg_index = finger / 4;
@@ -1016,6 +1151,9 @@ static void synaptics_rmi4_f1a_report(struct synaptics_rmi4_data *rmi4_data,
 				__func__);
 		return;
 	}
+
+	if (rmi4_data->dt2w_active)
+		return;
 
 	data = f1a->button_data_buffer;
 
@@ -2076,6 +2214,14 @@ EXPORT_SYMBOL(synaptics_rmi4_new_function);
  * and creates a work queue for detection of other expansion Function
  * modules.
  */
+static ssize_t synaptics_rmi4_dt2w_enable_show(struct device *dev,
+		struct device_attribute *attr, char *buf);
+static ssize_t synaptics_rmi4_dt2w_enable_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count);
+static DEVICE_ATTR(dt2w_enable, S_IRUGO | S_IWUSR | S_IWGRP,
+		synaptics_rmi4_dt2w_enable_show,
+		synaptics_rmi4_dt2w_enable_store);
+
 static int __devinit synaptics_rmi4_probe(struct i2c_client *client,
 		const struct i2c_device_id *dev_id)
 {
@@ -2170,6 +2316,13 @@ static int __devinit synaptics_rmi4_probe(struct i2c_client *client,
 
 	init_waitqueue_head(&rmi4_data->wait);
 	mutex_init(&(rmi4_data->rmi4_io_ctrl_mutex));
+	mutex_init(&(rmi4_data->dt2w_mutex));
+	spin_lock_init(&(rmi4_data->dt2w_lock));
+	wake_lock_init(&(rmi4_data->dt2w_wl), WAKE_LOCK_SUSPEND, "synaptics_dt2w");
+	rmi4_data->dt2w_enable = false;
+	rmi4_data->dt2w_active = false;
+	rmi4_data->irq_wake_enabled = false;
+	rmi4_data->screen_off = false;
 
 	if (platform_data->reset_gpio) {
 		if (gpio_is_valid(platform_data->reset_gpio)) {
@@ -2226,6 +2379,7 @@ static int __devinit synaptics_rmi4_probe(struct i2c_client *client,
 	set_bit(EV_ABS, rmi4_data->input_dev->evbit);
 	set_bit(BTN_TOUCH, rmi4_data->input_dev->keybit);
 	set_bit(BTN_TOOL_FINGER, rmi4_data->input_dev->keybit);
+	input_set_capability(rmi4_data->input_dev, EV_KEY, KEY_WAKEUP);
 
 #ifdef INPUT_PROP_DIRECT
 	set_bit(INPUT_PROP_DIRECT, rmi4_data->input_dev->propbit);
@@ -2349,6 +2503,14 @@ static int __devinit synaptics_rmi4_probe(struct i2c_client *client,
 		}
 	}
 
+	retval = sysfs_create_file(&client->dev.kobj, &dev_attr_dt2w_enable.attr);
+	if (retval < 0) {
+		dev_err(&client->dev,
+				"%s: Failed to create dt2w_enable sysfs attribute\n",
+				__func__);
+		goto err_sysfs;
+	}
+
 	return retval;
 
 err_sysfs:
@@ -2422,12 +2584,19 @@ static int __devexit synaptics_rmi4_remove(struct i2c_client *client)
 	rmi4_data->touch_stopped = true;
 	wake_up(&rmi4_data->wait);
 
+	if (rmi4_data->irq_wake_enabled) {
+		disable_irq_wake(rmi4_data->irq);
+		rmi4_data->irq_wake_enabled = false;
+	}
+
 	synaptics_rmi4_irq_acquire(rmi4_data, false);
 
+	sysfs_remove_file(&client->dev.kobj, &dev_attr_dt2w_enable.attr);
 	for (attr_count = 0; attr_count < ARRAY_SIZE(attrs); attr_count++) {
 		sysfs_remove_file(&rmi4_data->input_dev->dev.kobj,
 				&attrs[attr_count].attr);
 	}
+	wake_lock_destroy(&rmi4_data->dt2w_wl);
 
 	input_unregister_device(rmi4_data->input_dev);
 
@@ -2582,41 +2751,147 @@ static void synaptics_rmi4_sensor_wake(struct synaptics_rmi4_data *rmi4_data)
 	return;
 }
 
+static void synaptics_dt2w_set_irq_wake(struct synaptics_rmi4_data *rmi4_data,
+		bool enable)
+{
+	int rc;
+
+	if (enable && !rmi4_data->irq_wake_enabled) {
+		rc = enable_irq_wake(rmi4_data->irq);
+		if (rc == 0)
+			rmi4_data->irq_wake_enabled = true;
+		else
+			dev_err(&rmi4_data->i2c_client->dev,
+				"%s: enable_irq_wake failed: %d\n", __func__, rc);
+	} else if (!enable && rmi4_data->irq_wake_enabled) {
+		rc = disable_irq_wake(rmi4_data->irq);
+		if (rc == 0)
+			rmi4_data->irq_wake_enabled = false;
+		else
+			dev_err(&rmi4_data->i2c_client->dev,
+				"%s: disable_irq_wake failed: %d\n", __func__, rc);
+	}
+}
+
+static void synaptics_release_all_fingers(struct synaptics_rmi4_data *rmi4_data)
+{
+#ifdef TYPE_B_PROTOCOL
+	unsigned char finger;
+	for (finger = 0; finger < rmi4_data->num_of_fingers; finger++) {
+		input_mt_slot(rmi4_data->input_dev, finger);
+		input_mt_report_slot_state(rmi4_data->input_dev,
+				MT_TOOL_FINGER, false);
+	}
+#else
+	input_mt_sync(rmi4_data->input_dev);
+#endif
+	input_report_key(rmi4_data->input_dev, BTN_TOUCH, 0);
+	input_report_key(rmi4_data->input_dev, BTN_TOOL_FINGER, 0);
+	input_sync(rmi4_data->input_dev);
+}
+
+/* Caller must hold rmi4_data->dt2w_mutex */
+static void synaptics_enter_screen_off_locked(struct synaptics_rmi4_data *rmi4_data)
+{
+	unsigned long flags;
+
+	rmi4_data->screen_off = true;
+	if (rmi4_data->dt2w_enable) {
+		spin_lock_irqsave(&rmi4_data->dt2w_lock, flags);
+		synaptics_dt2w_reset_state_locked(rmi4_data);
+		rmi4_data->dt2w_active = true;
+		spin_unlock_irqrestore(&rmi4_data->dt2w_lock, flags);
+
+		synaptics_release_all_fingers(rmi4_data);
+		if (rmi4_data->sensor_sleep)
+			synaptics_rmi4_sensor_wake(rmi4_data);
+		synaptics_rmi4_irq_enable(rmi4_data, true);
+		synaptics_dt2w_set_irq_wake(rmi4_data, true);
+		dev_info(&rmi4_data->i2c_client->dev,
+			"dt2w: active (doze mode, irq_wake=%d)\n",
+			rmi4_data->irq_wake_enabled);
+	} else {
+		spin_lock_irqsave(&rmi4_data->dt2w_lock, flags);
+		rmi4_data->dt2w_active = false;
+		synaptics_dt2w_reset_state_locked(rmi4_data);
+		spin_unlock_irqrestore(&rmi4_data->dt2w_lock, flags);
+
+		synaptics_dt2w_set_irq_wake(rmi4_data, false);
+		if (!rmi4_data->sensor_sleep) {
+			wake_up(&rmi4_data->wait);
+			synaptics_rmi4_irq_enable(rmi4_data, false);
+			synaptics_rmi4_sensor_sleep(rmi4_data);
+		}
+	}
+}
+
+/* Caller must hold rmi4_data->dt2w_mutex */
+static void synaptics_exit_screen_off_locked(struct synaptics_rmi4_data *rmi4_data)
+{
+	unsigned long flags;
+	bool was_dt2w;
+
+	rmi4_data->screen_off = false;
+	spin_lock_irqsave(&rmi4_data->dt2w_lock, flags);
+	was_dt2w = rmi4_data->dt2w_active;
+	rmi4_data->dt2w_active = false;
+	synaptics_dt2w_reset_state_locked(rmi4_data);
+	spin_unlock_irqrestore(&rmi4_data->dt2w_lock, flags);
+
+	synaptics_dt2w_set_irq_wake(rmi4_data, false);
+	if (was_dt2w) {
+		synaptics_release_all_fingers(rmi4_data);
+		dev_info(&rmi4_data->i2c_client->dev, "dt2w: inactive (screen on)\n");
+	}
+
+	synaptics_rmi4_sensor_wake(rmi4_data);
+	synaptics_rmi4_irq_enable(rmi4_data, true);
+}
+
+static ssize_t synaptics_rmi4_dt2w_enable_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
+	return snprintf(buf, PAGE_SIZE, "%u\n", rmi4_data->dt2w_enable ? 1 : 0);
+}
+
+static ssize_t synaptics_rmi4_dt2w_enable_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
+	unsigned int val;
+
+	if (sscanf(buf, "%u", &val) != 1)
+		return -EINVAL;
+
+	mutex_lock(&rmi4_data->dt2w_mutex);
+	rmi4_data->dt2w_enable = (val != 0);
+	dev_info(&rmi4_data->i2c_client->dev, "dt2w_enable=%u\n",
+		 rmi4_data->dt2w_enable ? 1 : 0);
+	if (rmi4_data->screen_off)
+		synaptics_enter_screen_off_locked(rmi4_data);
+	mutex_unlock(&rmi4_data->dt2w_mutex);
+
+	return count;
+}
+
 #ifdef CONFIG_HAS_EARLYSUSPEND
- /**
- * synaptics_rmi4_early_suspend()
- *
- * Called by the kernel during the early suspend phase when the system
- * enters suspend.
- *
- * This function calls synaptics_rmi4_sensor_sleep() to stop finger
- * data acquisition and put the sensor to sleep.
- */
 static void synaptics_rmi4_early_suspend(struct early_suspend *h)
 {
 	struct synaptics_rmi4_data *rmi4_data =
 			container_of(h, struct synaptics_rmi4_data,
 			early_suspend);
-	rmi4_data->touch_stopped = true;
-	wake_up(&rmi4_data->wait);
-	synaptics_rmi4_irq_enable(rmi4_data, false);
-	synaptics_rmi4_sensor_sleep(rmi4_data);
+
+	mutex_lock(&rmi4_data->dt2w_mutex);
+	if (!rmi4_data->dt2w_enable)
+		rmi4_data->touch_stopped = true;
+	synaptics_enter_screen_off_locked(rmi4_data);
+	mutex_unlock(&rmi4_data->dt2w_mutex);
 
 	if (rmi4_data->full_pm_cycle)
-		synaptics_suspend(&(rmi4_data->input_dev->dev));
-
-	return;
+		synaptics_suspend(&(rmi4_data->i2c_client->dev));
 }
 
- /**
- * synaptics_rmi4_late_resume()
- *
- * Called by the kernel during the late resume phase when the system
- * wakes up from suspend.
- *
- * This function goes through the sensor wake process if the system wakes
- * up from early suspend (without going into suspend).
- */
 static void synaptics_rmi4_late_resume(struct early_suspend *h)
 {
 	struct synaptics_rmi4_data *rmi4_data =
@@ -2624,15 +2899,12 @@ static void synaptics_rmi4_late_resume(struct early_suspend *h)
 			early_suspend);
 
 	if (rmi4_data->full_pm_cycle)
-		synaptics_resume(&(rmi4_data->input_dev->dev));
+		synaptics_resume(&(rmi4_data->i2c_client->dev));
 
-	if (rmi4_data->sensor_sleep == true) {
-		synaptics_rmi4_sensor_wake(rmi4_data);
-		rmi4_data->touch_stopped = false;
-		synaptics_rmi4_irq_enable(rmi4_data, true);
-	}
-
-	return;
+	mutex_lock(&rmi4_data->dt2w_mutex);
+	rmi4_data->touch_stopped = false;
+	synaptics_exit_screen_off_locked(rmi4_data);
+	mutex_unlock(&rmi4_data->dt2w_mutex);
 }
 #endif
 
@@ -2707,11 +2979,9 @@ int synaptics_tinno_suspend(void)
 	const struct synaptics_dsx_platform_data *platform_data =
 			g_rmi4_data->board;
 
-	if (!g_rmi4_data->sensor_sleep) {
-		wake_up(&g_rmi4_data->wait);
-		synaptics_rmi4_sensor_sleep(g_rmi4_data);
-		synaptics_rmi4_irq_enable(g_rmi4_data, false);		
-	}
+	mutex_lock(&g_rmi4_data->dt2w_mutex);
+	synaptics_enter_screen_off_locked(g_rmi4_data);
+	mutex_unlock(&g_rmi4_data->dt2w_mutex);
 
 	/*if (platform_data->regulator_en){
 		printk("Magnum disable  tp vdd vci \n",__func__);
@@ -2746,9 +3016,10 @@ int synaptics_tinno_resume(void)
 		regulator_enable(g_rmi4_data->regulator_vio);
 	}*/
 
-	synaptics_rmi4_sensor_wake(g_rmi4_data);
-	synaptics_rmi4_irq_enable(g_rmi4_data, true);
-	
+	mutex_lock(&g_rmi4_data->dt2w_mutex);
+	synaptics_exit_screen_off_locked(g_rmi4_data);
+	mutex_unlock(&g_rmi4_data->dt2w_mutex);
+
 	return 0;
 }
 
@@ -2765,70 +3036,50 @@ int synaptics_tinno_resume(void)
 static int synaptics_suspend(struct device *dev)
 {
 	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
-	dev_dbg(&g_rmi4_data->i2c_client->dev,"Magnum  ctp suspend\n");
-	dev_dbg(&rmi4_data->i2c_client->dev,"Magnum %s\n",__func__);
-	const struct synaptics_dsx_platform_data *platform_data =
-			rmi4_data->board;
 
-	if (!rmi4_data->sensor_sleep) {
-		dev_dbg(&g_rmi4_data->i2c_client->dev,"Magnum  sensor_sleep\n");
+	mutex_lock(&rmi4_data->dt2w_mutex);
+	if (rmi4_data->dt2w_active) {
+		/* Keep touch IC in low-power doze mode and IRQ armed for LP0 wake */
+		synaptics_dt2w_set_irq_wake(rmi4_data, true);
+	} else if (!rmi4_data->sensor_sleep) {
 		wake_up(&rmi4_data->wait);
 		synaptics_rmi4_irq_enable(rmi4_data, false);
 		synaptics_rmi4_sensor_sleep(rmi4_data);
 	}
-
-/*	if (platform_data->regulator_en){
-		printk("Magnum disable  tp vdd vci \n",__func__);
-		regulator_disable(rmi4_data->regulator_vdd);
-		regulator_disable(rmi4_data->regulator_vio);
-	} */
+	mutex_unlock(&rmi4_data->dt2w_mutex);
 
 	return 0;
 }
 
- /**
- * synaptics_rmi4_resume()
- *
- * Called by the kernel during the resume phase when the system
- * wakes up from suspend.
- *
- * This function turns on the power to the sensor, wakes the sensor
- * from sleep, enables the interrupt, and starts finger data
- * acquisition.
- */
 static int synaptics_resume(struct device *dev)
 {
 	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
-	dev_dbg(&rmi4_data->i2c_client->dev,"Magnum %s\n",__func__);
-	const struct synaptics_dsx_platform_data *platform_data =
-			rmi4_data->board;
 
-/*	if (platform_data->regulator_en){
-		printk("Magnum enable  tp vdd vci \n",__func__);
-		regulator_enable(rmi4_data->regulator_vdd);
-		regulator_enable(rmi4_data->regulator_vio);
-	} */
-
-	synaptics_rmi4_sensor_wake(rmi4_data);
-	synaptics_rmi4_irq_enable(rmi4_data, true);
+	mutex_lock(&rmi4_data->dt2w_mutex);
+	if (rmi4_data->dt2w_active) {
+		/* Still screen-off in DT2W mode (e.g. woke from LP0 on 1st tap) */
+		synaptics_rmi4_irq_enable(rmi4_data, true);
+	} else {
+		synaptics_rmi4_sensor_wake(rmi4_data);
+		synaptics_rmi4_irq_enable(rmi4_data, true);
+	}
+	mutex_unlock(&rmi4_data->dt2w_mutex);
 
 	return 0;
 }
 
- static int synaptics_idle(struct device *dev)
+static int synaptics_idle(struct device *dev)
 {
-	//	printk("Magnum %s()\n",__func__);
-		return 0;
- }
+	return 0;
+}
 
 static int synaptics_enable(struct input_dev *input_dev)
 {
 	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(&input_dev->dev);
-	const struct synaptics_dsx_platform_data *platform_data =
-			rmi4_data->board;
 
-	synaptics_rmi4_sensor_wake(rmi4_data);
-	synaptics_rmi4_irq_enable(rmi4_data, true);
+	mutex_lock(&rmi4_data->dt2w_mutex);
+	synaptics_exit_screen_off_locked(rmi4_data);
+	mutex_unlock(&rmi4_data->dt2w_mutex);
 
 	return 0;
 }
@@ -2836,13 +3087,10 @@ static int synaptics_enable(struct input_dev *input_dev)
 static int synaptics_disable(struct input_dev *input_dev)
 {
 	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(&input_dev->dev);
-	const struct synaptics_dsx_platform_data *platform_data = rmi4_data->board;
 
-	if (!rmi4_data->sensor_sleep) {
-		wake_up(&rmi4_data->wait);
-		synaptics_rmi4_irq_enable(rmi4_data, false);
-		synaptics_rmi4_sensor_sleep(rmi4_data);
-	}
+	mutex_lock(&rmi4_data->dt2w_mutex);
+	synaptics_enter_screen_off_locked(rmi4_data);
+	mutex_unlock(&rmi4_data->dt2w_mutex);
 
 	return 0;
 }
